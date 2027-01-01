@@ -39,23 +39,121 @@ import { STYLE } from '../data/style';
 import { currentAccount, saveCurrentAccount, heartbeat, apiOnline, type PetalInstance, type OnlinePlayer } from '../data/account';
 import { drawPetal, drawMob, drawHero } from './art';
 
-// 地图沿用 4000×4000 的设计坐标绘制，再统一放大到 8000×8000 的实际世界。
-// 这样地标、碰撞体、区域机制与小地图可以共用同一套数据，不会放大后错位。
-const DESIGN_WORLD = 4000;
+// 新的逻辑世界为 5600×5600 设计坐标，再按 MAP_SCALE 放大到 11200×11200。
+// 现有地标、区域和手工障碍仍使用旧的 4000×4000 布局坐标，通过 LAYOUT_SCALE 等比放大，
+// 因此中心点、出生点、传送门、碰撞体、刷怪区和小地图不会各自漂移。
+const DESIGN_WORLD = 5600;
 const MAP_SCALE = 2;
 const WORLD = DESIGN_WORLD * MAP_SCALE;
-const CENTER = DESIGN_WORLD / 2;
 const WORLD_CENTER = WORLD / 2;
-const SPAWN_MARGIN = 520 * MAP_SCALE;
-/** 大地图下怪物/弹幕整体提速倍率（世界放大 2 倍，速度提 ~1.4 倍） */
+const LEGACY_WORLD = 4000;
+const LEGACY_CENTER = LEGACY_WORLD / 2;
+const LAYOUT_SCALE = DESIGN_WORLD / LEGACY_WORLD;
+/** 旧地图设计坐标 → 实际世界坐标的总倍率（2.8） */
+const MAP_WORLD_SCALE = MAP_SCALE * LAYOUT_SCALE;
+/** 旧地图布局中心；实际世界中心是 WORLD_CENTER，二者等比映射后重合。 */
+const CENTER = LEGACY_CENTER;
+const SPAWN_MARGIN = 520 * MAP_WORLD_SCALE;
+/** 怪物移动与部分弹幕的既有速度倍率；本轮只随地图尺度修正坐标换算，不改变战斗手感。 */
 const MOB_SPD = 1.4;
+/** 花瓣冲刺参数：冲刺距离明显大于环绕半径，攻击动作结束前回收。 */
+const PETAL_LUNGE_MIN = 58;
+const ATTACK_ANIM_TIME = 0.34;
+
+/**
+ * 花瓣碰撞近似形状：offset 是图形原点到碰撞圆心的距离（单位为绘制尺寸 s），
+ * radius 是碰撞圆半径。牙/叶等长形花瓣覆盖到尖端，轮胎/毒腺等圆形花瓣不额外放大。
+ */
+const PETAL_HIT_SHAPES: Record<PetalKind, { offset: number; radius: number }> = {
+  tooth: { offset: 1.12, radius: 1.58 },
+  fang: { offset: 1.16, radius: 1.62 },
+  tire: { offset: 1.02, radius: 1.08 },
+  rotor: { offset: 0.92, radius: 1.18 },
+  trash: { offset: 1.02, radius: 1.08 },
+  mandible: { offset: 1.12, radius: 1.58 },
+  battery: { offset: 1.02, radius: 1.52 },
+  meat: { offset: 1.12, radius: 1.12 },
+  leaf: { offset: 1.12, radius: 1.58 },
+  flower: { offset: 0.85, radius: 1.02 },
+  honey: { offset: 0.92, radius: 1.34 },
+  eye: { offset: 0.95, radius: 1.05 },
+  leg: { offset: 1.22, radius: 1.62 },
+  shell: { offset: 0.92, radius: 1.02 },
+  shock: { offset: 1.05, radius: 1.42 },
+  pollen: { offset: 1.0, radius: 1.12 },
+  venom: { offset: 1.05, radius: 1.08 },
+  algae: { offset: 1.12, radius: 1.58 },
+  dew: { offset: 1.0, radius: 1.34 },
+  coil: { offset: 1.02, radius: 1.08 },
+  iris: { offset: 1.02, radius: 1.42 },
+};
 
 function worldPoint(x: number, y: number): { x: number; y: number } {
-  return { x: x * MAP_SCALE, y: y * MAP_SCALE };
+  return { x: x * MAP_WORLD_SCALE, y: y * MAP_WORLD_SCALE };
 }
 
 function worldRect(rect: [number, number, number, number]): [number, number, number, number] {
-  return [rect[0] * MAP_SCALE, rect[1] * MAP_SCALE, rect[2] * MAP_SCALE, rect[3] * MAP_SCALE];
+  return [rect[0] * MAP_WORLD_SCALE, rect[1] * MAP_WORLD_SCALE, rect[2] * MAP_WORLD_SCALE, rect[3] * MAP_WORLD_SCALE];
+}
+
+/** 固定种子伪随机：地图装饰每次进入都一致，也避免 Math.random 造成密度忽多忽少。 */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a += 0x6d2b79f5;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface DesignRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function rectsOverlap(a: DesignRect, b: DesignRect, pad = 0): boolean {
+  return a.x - pad < b.x + b.w + pad && a.x + a.w + pad > b.x - pad
+    && a.y - pad < b.y + b.h + pad && a.y + a.h + pad > b.y - pad;
+}
+
+/** 粗网格连通性检查：用于拒绝会把出生点和传送门之间主路彻底堵死的新增障碍。 */
+function gridReachable(
+  blocked: Uint8Array,
+  n: number,
+  start: { x: number; y: number },
+  goals: { x: number; y: number }[],
+  cell: number,
+): boolean {
+  const sx = clamp(Math.floor(start.x / cell), 0, n - 1);
+  const sy = clamp(Math.floor(start.y / cell), 0, n - 1);
+  if (blocked[sy * n + sx]) return false;
+  const seen = new Uint8Array(n * n);
+  const queue = [sy * n + sx];
+  seen[sy * n + sx] = 1;
+  for (let head = 0; head < queue.length; head++) {
+    const idx = queue[head];
+    const cx = idx % n;
+    const cy = Math.floor(idx / n);
+    const neighbors = [
+      [cx - 1, cy], [cx + 1, cy], [cx, cy - 1], [cx, cy + 1],
+    ];
+    for (const [nx, ny] of neighbors) {
+      if (nx < 0 || ny < 0 || nx >= n || ny >= n) continue;
+      const ni = ny * n + nx;
+      if (seen[ni] || blocked[ni]) continue;
+      seen[ni] = 1;
+      queue.push(ni);
+    }
+  }
+  return goals.every((p) => {
+    const gx = clamp(Math.floor(p.x / cell), 0, n - 1);
+    const gy = clamp(Math.floor(p.y / cell), 0, n - 1);
+    return !!seen[gy * n + gx];
+  });
 }
 
 // 各图出生点（[地图编号] 的默认安全点）
@@ -199,6 +297,8 @@ interface FlowerState {
   stars: number;
   aim: number;
   atkTimer: number;
+  /** 当前挥瓣动作剩余时间；>0 时花瓣沿冲刺曲线向外飞出并回收。 */
+  attackAnimTimer: number;
   invuln: number;
   node: Container;
   body: Graphics;
@@ -255,8 +355,8 @@ export class GameDirector extends Script<Scene> {
   private thornWarned = false;
 
   // 输入
-  private mouseWX = CENTER;
-  private mouseWY = CENTER + 60;
+  private mouseWX = WORLD_CENTER;
+  private mouseWY = WORLD_CENTER + 168;
   private attackHeld = false;
   private defendHeld = false;
   private joyId: number | null = null;
@@ -271,6 +371,13 @@ export class GameDirector extends Script<Scene> {
   private safeY = CENTER - 80;
   private safeR = 130;
   private rangedCd: Partial<Record<PetalKind, number>> = {};
+  /** 最近一帧每片花瓣的实时世界坐标/碰撞半径，动画绘制与伤害判定共用。 */
+  private petalRuntime: { x: number; y: number; r: number; active: boolean }[] = [];
+  /** 本次出招内，每只怪已经被哪些花瓣命中；避免持续重叠时每帧重复扣血。 */
+  private attackHitMobs = new Map<Mob, Set<number>>();
+  private attackLifeSteal = 0;
+  private attackHealDone = false;
+  private attackFxDone = false;
 
   onStart(): void {
     this.bg = new Graphics();
@@ -381,6 +488,8 @@ export class GameDirector extends Script<Scene> {
 
   private teardownWorld(): void {
     this.running = false;
+    this.attackHitMobs.clear();
+    this.petalRuntime = [];
     this.worldLayer.removeChildren();
     this.fxLayer.removeChildren();
     this.mobs = [];
@@ -408,6 +517,7 @@ export class GameDirector extends Script<Scene> {
   // ---- 环境背景 ----
   private drawAmbient(): void {
     this.bg.clear();
+    this.bg.scale.set(1);
     const bands = ['#0b2433', '#0d2c40', '#103750', '#144a66', '#18618a', '#1d7eb0'];
     const bh = 1088 / bands.length;
     for (let i = 0; i < bands.length; i++) {
@@ -446,17 +556,26 @@ export class GameDirector extends Script<Scene> {
   // ---- 地图 ----
   private buildMap(): void {
     this.bg.clear();
-    this.bg.scale.set(MAP_SCALE);
+    this.bg.scale.set(MAP_WORLD_SCALE);
     this.colliders = [];
+    this.petalRuntime = [];
+    this.attackHitMobs.clear();
     this.safeR = 130; // 先重置，防止换图反复放大
     if (this.mapId === 2) this.buildSewer();
     else if (this.mapId === 3) this.buildGarden();
     else this.buildCity();
+    // 固定种子的额外障碍在旧设计坐标中生成，视觉矩形和 collider 共用同一个 rect。
+    this.addProceduralObstacles();
     // 背景在地形设计坐标中绘制；逻辑坐标全部转换为放大后的世界坐标。
-    this.colliders = this.colliders.map((c) => ({ x: c.x * MAP_SCALE, y: c.y * MAP_SCALE, w: c.w * MAP_SCALE, h: c.h * MAP_SCALE }));
-    this.safeX *= MAP_SCALE;
-    this.safeY *= MAP_SCALE;
-    this.safeR *= MAP_SCALE;
+    this.colliders = this.colliders.map((c) => ({
+      x: c.x * MAP_WORLD_SCALE,
+      y: c.y * MAP_WORLD_SCALE,
+      w: c.w * MAP_WORLD_SCALE,
+      h: c.h * MAP_WORLD_SCALE,
+    }));
+    this.safeX *= MAP_WORLD_SCALE;
+    this.safeY *= MAP_WORLD_SCALE;
+    this.safeR *= MAP_WORLD_SCALE;
     this.drawZoneBorders();
     this.drawZoneLabels();
     this.drawPortals();
@@ -518,13 +637,305 @@ export class GameDirector extends Script<Scene> {
     }
   }
 
+  /** 一次性绘制地面层次：固定种子的噪点、泥土/草簇、明暗块与碎石，不进入每帧渲染。 */
+  private drawGroundDetail(g: Graphics, mapId: number): void {
+    const rnd = mulberry32(0x51f0 + mapId * 7919);
+    const W = LEGACY_WORLD;
+
+    if (mapId === 1) {
+      for (let i = 0; i < 1050; i++) {
+        const x = rnd() * W;
+        const y = rnd() * W;
+        const s = 1 + rnd() * 4;
+        g.rect(x, y, s, s * (0.5 + rnd())).fill({
+          color: rnd() > 0.5 ? 0xffffff : 0x000000,
+          alpha: 0.025 + rnd() * 0.04,
+        });
+      }
+      for (let i = 0; i < 170; i++) {
+        g.ellipse(rnd() * W, rnd() * W, 8 + rnd() * 28, 5 + rnd() * 18).fill({
+          color: rnd() > 0.5 ? 0x46515b : 0x74808a,
+          alpha: 0.045 + rnd() * 0.04,
+        });
+      }
+      for (let i = 0; i < 80; i++) {
+        const x = rnd() * W;
+        const y = rnd() * W;
+        g.moveTo(x, y).lineTo(x + 12 + rnd() * 28, y + (rnd() - 0.5) * 10).stroke({
+          color: 0x303840,
+          width: 1.5,
+          alpha: 0.16,
+        });
+      }
+      return;
+    }
+
+    if (mapId === 2) {
+      for (let i = 0; i < 850; i++) {
+        const x = rnd() * W;
+        const y = rnd() * W;
+        g.rect(x, y, 2 + rnd() * 5, 1 + rnd() * 3).fill({
+          color: rnd() > 0.45 ? 0x6f8794 : 0x071016,
+          alpha: 0.035 + rnd() * 0.05,
+        });
+      }
+      for (let i = 0; i < 150; i++) {
+        g.ellipse(rnd() * W, rnd() * W, 10 + rnd() * 34, 6 + rnd() * 20).fill({
+          color: rnd() > 0.5 ? 0x2c5968 : 0x0d171d,
+          alpha: 0.08 + rnd() * 0.08,
+        });
+      }
+      for (let i = 0; i < 90; i++) {
+        const x = rnd() * W;
+        const y = rnd() * W;
+        g.rect(x, y, 18 + rnd() * 46, 2 + rnd() * 4).fill({ color: 0x0b141a, alpha: 0.16 });
+      }
+      return;
+    }
+
+    for (let i = 0; i < 1250; i++) {
+      const x = rnd() * W;
+      const y = rnd() * W;
+      g.rect(x, y, 2, 4 + rnd() * 8).fill({
+        color: rnd() > 0.5 ? 0x67a85a : 0x1f4424,
+        alpha: 0.16 + rnd() * 0.18,
+      });
+    }
+    for (let i = 0; i < 190; i++) {
+      g.ellipse(rnd() * W, rnd() * W, 12 + rnd() * 34, 8 + rnd() * 22).fill({
+        color: rnd() > 0.45 ? 0x6b4a2d : 0x244b25,
+        alpha: 0.1 + rnd() * 0.1,
+      });
+    }
+    for (let i = 0; i < 120; i++) {
+      const colors = [0xffd23f, 0xff8fd0, 0xf4f7f9, 0xb56bff];
+      g.circle(rnd() * W, rnd() * W, 2 + rnd() * 2.5).fill({
+        color: colors[Math.floor(rnd() * colors.length)],
+        alpha: 0.55,
+      });
+    }
+  }
+
+  /** 城市道路边缘的碎石和磨损点，避免大色块边缘像硬切线。 */
+  private drawRoadEdgeDetail(g: Graphics): void {
+    const rnd = mulberry32(0x91cafe);
+    for (let i = 0; i < 280; i++) {
+      const horizontal = i % 2 === 0;
+      const t = rnd() * LEGACY_WORLD;
+      const edge = (rnd() < 0.5 ? -1 : 1) * (118 + rnd() * 20);
+      const x = horizontal ? t : CENTER + edge;
+      const y = horizontal ? CENTER + edge : t;
+      g.rect(x, y, 3 + rnd() * 9, 2 + rnd() * 5).fill({
+        color: rnd() > 0.5 ? 0x343a41 : 0x7b858d,
+        alpha: 0.22 + rnd() * 0.18,
+      });
+    }
+  }
+
+  /** 下水道水道边缘的泡沫与湿痕。 */
+  private drawWaterEdgeDetail(g: Graphics): void {
+    const rnd = mulberry32(0x5e17);
+    for (let i = 0; i < 260; i++) {
+      const horizontal = i % 2 === 0;
+      const side = rnd() < 0.5 ? -1 : 1;
+      const t = rnd() * LEGACY_WORLD;
+      const edge = CENTER + side * (276 + rnd() * 18);
+      const x = horizontal ? t : edge;
+      const y = horizontal ? edge : t;
+      g.ellipse(x, y, 4 + rnd() * 13, 2 + rnd() * 5).fill({
+        color: 0x9fc6d4,
+        alpha: 0.16 + rnd() * 0.16,
+      });
+    }
+  }
+
+  /** 花园池塘岸边的小石子和草簇。 */
+  private drawPondShoreDetail(g: Graphics): void {
+    const rnd = mulberry32(0x70a5);
+    for (let i = 0; i < 110; i++) {
+      const a = rnd() * Math.PI * 2;
+      const x = CENTER + Math.cos(a) * (462 + rnd() * 28);
+      const y = CENTER - 1000 + Math.sin(a) * (302 + rnd() * 22);
+      if (rnd() < 0.55) {
+        g.ellipse(x, y, 4 + rnd() * 8, 3 + rnd() * 5).fill({ color: 0x8a806c, alpha: 0.55 });
+      } else {
+        g.rect(x, y - 4, 2, 8 + rnd() * 8).fill({ color: 0x5f9b48, alpha: 0.65 });
+      }
+    }
+  }
+
+  /** 新增障碍物：固定种子、避开出生点/安全区/传送门/主路，并做粗网格连通性兜底。 */
+  private addProceduralObstacles(): void {
+    const mapId = this.mapId;
+    const rnd = mulberry32(0x0b57 + mapId * 104729);
+    const W = LEGACY_WORLD;
+    const C = CENTER;
+    const CELL = 24;
+    const N = Math.ceil(W / CELL);
+    const playerDesignRadius = PLAYER_RADIUS / MAP_WORLD_SCALE;
+    const gridPad = playerDesignRadius + 2;
+    const blocked = new Uint8Array(N * N);
+
+    const markRect = (r: DesignRect, pad: number): void => {
+      const x0 = clamp(Math.floor((r.x - pad) / CELL), 0, N - 1);
+      const x1 = clamp(Math.floor((r.x + r.w + pad) / CELL), 0, N - 1);
+      const y0 = clamp(Math.floor((r.y - pad) / CELL), 0, N - 1);
+      const y1 = clamp(Math.floor((r.y + r.h + pad) / CELL), 0, N - 1);
+      for (let gy = y0; gy <= y1; gy++) {
+        for (let gx = x0; gx <= x1; gx++) blocked[gy * N + gx] = 1;
+      }
+    };
+    const unmarkRect = (r: DesignRect, pad: number): void => {
+      const x0 = clamp(Math.floor((r.x - pad) / CELL), 0, N - 1);
+      const x1 = clamp(Math.floor((r.x + r.w + pad) / CELL), 0, N - 1);
+      const y0 = clamp(Math.floor((r.y - pad) / CELL), 0, N - 1);
+      const y1 = clamp(Math.floor((r.y + r.h + pad) / CELL), 0, N - 1);
+      for (let gy = y0; gy <= y1; gy++) {
+        for (let gx = x0; gx <= x1; gx++) blocked[gy * N + gx] = 0;
+      }
+    };
+
+    for (const c of this.colliders) markRect(c, gridPad);
+
+    const spawnWorld = MAP_SPAWNS[mapId];
+    const spawn = { x: spawnWorld.x / MAP_WORLD_SCALE, y: spawnWorld.y / MAP_WORLD_SCALE };
+    const portals = this.portals().map((p) => ({ x: p.x / MAP_WORLD_SCALE, y: p.y / MAP_WORLD_SCALE }));
+    // 现有地图本身若因粗网格误差被判为不连通，就保守地不额外放障碍，避免误堵。
+    if (!gridReachable(blocked, N, spawn, portals, CELL)) return;
+
+    const forbidden = (x: number, y: number, w: number, h: number): boolean => {
+      const cx = x + w / 2;
+      const cy = y + h / 2;
+      const nearCircle = (px: number, py: number, radius: number): boolean =>
+        rectsOverlap({ x, y, w, h }, { x: px - radius, y: py - radius, w: radius * 2, h: radius * 2 }, 0);
+
+      if (nearCircle(spawn.x, spawn.y, 215)) return true;
+      if (nearCircle(this.safeX, this.safeY, this.safeR + 185)) return true;
+      if (portals.some((p) => nearCircle(p.x, p.y, 185))) return true;
+
+      if (mapId === 1) {
+        // 中央十字道路始终清空。
+        if (Math.abs(cx - C) < 120 + w / 2 + 12) return true;
+        if (Math.abs(cy - C) < 120 + h / 2 + 12) return true;
+      } else if (mapId === 2) {
+        // 主水道、上方毒水池和下方蓄水池不摆障碍，避免挡住水流通道。
+        if (Math.abs(cx - C) < 280 + w / 2 + 10 || Math.abs(cy - C) < 280 + h / 2 + 10) return true;
+        if (cy - h / 2 < C - 420) return true;
+        if (cy + h / 2 > C + 440) return true;
+      } else {
+        const pondX = 460 + w / 2 + 28;
+        const pondY = 300 + h / 2 + 28;
+        if (((cx - C) / pondX) ** 2 + ((cy - (C - 1000)) / pondY) ** 2 < 1) return true;
+        const greenhouse: DesignRect = { x: C - 1200, y: C - 760, w: 560, h: 540 };
+        if (rectsOverlap({ x, y, w, h }, greenhouse, 26)) return true;
+        const maze: DesignRect = { x: C - 480, y: C - 480, w: 960, h: 960 };
+        if (rectsOverlap({ x, y, w, h }, maze, 20)) return true;
+        for (const t of GARDEN_THORNS) {
+          if (rectsOverlap({ x, y, w, h }, t, 26)) return true;
+        }
+        // 南侧出生点到木门的必经短廊。
+        if (Math.abs(cx - C) < 150 + w / 2 && cy + h / 2 > C + 1250 && cy - h / 2 < C + 1850) return true;
+      }
+      return false;
+    };
+
+    const targetCount = mapId === 1 ? 145 : mapId === 2 ? 115 : 155;
+    let accepted = 0;
+    let attempts = 0;
+    while (accepted < targetCount && attempts < targetCount * 12) {
+      attempts++;
+      const variant = Math.floor(rnd() * 4);
+      let w = 24 + rnd() * 34;
+      let h = 24 + rnd() * 34;
+      if (mapId === 1 && variant === 1) {
+        w = 46 + rnd() * 30;
+        h = 22 + rnd() * 12;
+      } else if (mapId === 3 && variant === 0) {
+        w = 34 + rnd() * 30;
+        h = 34 + rnd() * 30;
+      }
+      const x = 72 + rnd() * (W - 144 - w);
+      const y = 72 + rnd() * (W - 144 - h);
+      const candidate: DesignRect = { x, y, w, h };
+      if (forbidden(x, y, w, h)) continue;
+      if (this.colliders.some((c) => rectsOverlap(candidate, c, 16))) continue;
+
+      markRect(candidate, gridPad);
+      if (!gridReachable(blocked, N, spawn, portals, CELL)) {
+        unmarkRect(candidate, gridPad);
+        continue;
+      }
+
+      // 视觉绘制与碰撞矩形使用同一个 x/y/w/h，且都在旧设计坐标系中。
+      this.drawScatteredProp(candidate, mapId, variant);
+      this.colliders.push(candidate);
+      accepted++;
+    }
+  }
+
+  private drawScatteredProp(r: DesignRect, mapId: number, variant: number): void {
+    const g = this.bg;
+    const { x, y, w, h } = r;
+    if (mapId === 1) {
+      if (variant === 0) {
+        g.roundRect(x, y, w, h, 6).fill(0x7a5434).stroke({ color: 0x4d331d, width: 3 });
+        g.ellipse(x + w / 2, y + h * 0.42, w * 0.38, h * 0.28).fill(0x4f9a4f);
+      } else if (variant === 1) {
+        g.roundRect(x, y, w, h, 5).fill(0x8a6238).stroke({ color: 0x5a3d22, width: 3 });
+        g.moveTo(x + 8, y + h / 2).lineTo(x + w - 8, y + h / 2).stroke({ color: 0x5a3d22, width: 2 });
+      } else if (variant === 2) {
+        g.roundRect(x, y, w, h, 8).fill(0x7b858d).stroke({ color: 0x343d44, width: 3 });
+        g.rect(x + 6, y + 5, w - 12, 5).fill(0xaab3b9);
+      } else {
+        g.roundRect(x, y, w, h, 10).fill(0x59636b).stroke({ color: 0x30383e, width: 3 });
+        g.circle(x + w * 0.35, y + h * 0.35, Math.min(w, h) * 0.18).fill(0x707b83);
+      }
+      return;
+    }
+
+    if (mapId === 2) {
+      if (variant === 0) {
+        g.roundRect(x, y, w, h, 6).fill(0x41505b).stroke({ color: 0x151b21, width: 3 });
+        g.rect(x + 6, y + 5, w - 12, 4).fill(0x66747e);
+      } else if (variant === 1) {
+        g.circle(x + w / 2, y + h / 2, Math.min(w, h) * 0.42).fill(0x53616c).stroke({ color: 0x202930, width: 3 });
+        g.circle(x + w / 2, y + h / 2, Math.min(w, h) * 0.16).fill(0xc98f3f);
+      } else if (variant === 2) {
+        g.roundRect(x, y, w, h, 9).fill(0x39444d).stroke({ color: 0x151b21, width: 3 });
+        g.rect(x + 7, y + h - 10, w - 14, 4).fill(0x222b32);
+      } else {
+        g.ellipse(x + w / 2, y + h / 2, w * 0.44, h * 0.38).fill(0x4a555e).stroke({ color: 0x202930, width: 3 });
+      }
+      return;
+    }
+
+    if (variant === 0) {
+      g.rect(x + w * 0.38, y + h * 0.48, w * 0.24, h * 0.42).fill(0x6a4a2a);
+      g.circle(x + w / 2, y + h * 0.36, Math.min(w, h) * 0.34).fill(0x3f7a33).stroke({ color: 0x2a5422, width: 3 });
+      g.circle(x + w * 0.38, y + h * 0.28, Math.min(w, h) * 0.12).fill(0x65b354);
+    } else if (variant === 1) {
+      g.roundRect(x, y, w, h, 7).fill(0x7a5434).stroke({ color: 0x4d331d, width: 3 });
+      for (let i = 0; i < 5; i++) {
+        g.circle(x + 8 + i * ((w - 16) / 4), y + h * 0.42, 3.5).fill([0xff8fd0, 0xffd23f, 0xf4f7f9][i % 3]);
+      }
+    } else if (variant === 2) {
+      g.ellipse(x + w / 2, y + h / 2, w * 0.44, h * 0.38).fill(0x4f8a3f).stroke({ color: 0x2f6a2f, width: 3 });
+      g.ellipse(x + w * 0.38, y + h * 0.38, w * 0.16, h * 0.12).fill(0x6fae5a);
+    } else {
+      g.roundRect(x, y, w, h, 8).fill(0x5a3f22).stroke({ color: 0x33230f, width: 3 });
+      g.ellipse(x + w / 2, y + h * 0.35, w * 0.36, h * 0.22).fill(0x4f9a4f);
+    }
+  }
+
   private buildCity(): void {
     const g = this.bg;
-    g.rect(0, 0, DESIGN_WORLD, DESIGN_WORLD).fill(hex(STYLE.ground));
-    g.rect(0, CENTER - 120, DESIGN_WORLD, 240).fill(hex(STYLE.road));
-    g.rect(CENTER - 120, 0, 240, DESIGN_WORLD).fill(hex(STYLE.road));
-    g.rect(0, CENTER - 4, DESIGN_WORLD, 8).fill(hex(STYLE.roadLine));
-    g.rect(CENTER - 4, 0, 8, DESIGN_WORLD).fill(hex(STYLE.roadLine));
+    g.rect(0, 0, LEGACY_WORLD, LEGACY_WORLD).fill(hex(STYLE.ground));
+    this.drawGroundDetail(g, 1);
+    g.rect(0, CENTER - 120, LEGACY_WORLD, 240).fill(hex(STYLE.road));
+    g.rect(CENTER - 120, 0, 240, LEGACY_WORLD).fill(hex(STYLE.road));
+    this.drawRoadEdgeDetail(g);
+    g.rect(0, CENTER - 4, LEGACY_WORLD, 8).fill(hex(STYLE.roadLine));
+    g.rect(CENTER - 4, 0, 8, LEGACY_WORLD).fill(hex(STYLE.roadLine));
     for (let i = -3; i <= 3; i++) {
       g.rect(CENTER - 130 + i * 40, CENTER - 150, 24, 60).fill(hex(STYLE.crosswalk));
       g.rect(CENTER - 150, CENTER - 130 + i * 40, 60, 24).fill(hex(STYLE.crosswalk));
@@ -559,8 +970,8 @@ export class GameDirector extends Script<Scene> {
 
     // 外圈大墙：让地图边界一眼可见，也避免玩家走到没有反馈的世界边缘。
     [
-      { x: 0, y: 0, w: 4000, h: 48 }, { x: 0, y: 3952, w: 4000, h: 48 },
-      { x: 0, y: 0, w: 48, h: 4000 }, { x: 3952, y: 0, w: 48, h: 4000 },
+      { x: 0, y: 0, w: LEGACY_WORLD, h: 48 }, { x: 0, y: LEGACY_WORLD - 48, w: LEGACY_WORLD, h: 48 },
+      { x: 0, y: 0, w: 48, h: LEGACY_WORLD }, { x: LEGACY_WORLD - 48, y: 0, w: 48, h: LEGACY_WORLD },
     ].forEach(addWall);
 
     // 四角主楼、南北沿街楼和入口内侧楼体，围出大块街区。
@@ -600,27 +1011,29 @@ export class GameDirector extends Script<Scene> {
   /** 地图 2：下水道「奔流管网」 */
   private buildSewer(): void {
     const g = this.bg;
-    g.rect(0, 0, DESIGN_WORLD, DESIGN_WORLD).fill(hex('#141d24'));
+    g.rect(0, 0, LEGACY_WORLD, LEGACY_WORLD).fill(hex('#141d24'));
+    this.drawGroundDetail(g, 2);
     // 地面石板纹
     for (let i = 0; i < 60; i++) {
-      const x = (i * 613) % DESIGN_WORLD;
-      const y = (i * 331) % DESIGN_WORLD;
+      const x = (i * 613) % LEGACY_WORLD;
+      const y = (i * 331) % LEGACY_WORLD;
       g.rect(x, y, 180, 120).stroke({ color: 0x1c2a33, width: 2, alpha: 0.6 });
     }
     // 主水道（横向两车道 + 纵向两列）
-    g.rect(0, CENTER - 280, DESIGN_WORLD, 560).fill(hex('#1d3a4a'));
-    g.rect(CENTER - 280, 0, 560, DESIGN_WORLD).fill(hex('#1d3a4a'));
+    g.rect(0, CENTER - 280, LEGACY_WORLD, 560).fill(hex('#1d3a4a'));
+    g.rect(CENTER - 280, 0, 560, LEGACY_WORLD).fill(hex('#1d3a4a'));
     // 清水（左）与污染水（右）配色区分
     g.rect(0, CENTER - 280, CENTER - 420, 560).fill({ color: hex('#2f6f8f'), alpha: 0.85 });
-    g.rect(CENTER + 420, CENTER - 280, DESIGN_WORLD - CENTER - 420, 560).fill({ color: hex('#7a2f3f'), alpha: 0.85 });
+    g.rect(CENTER + 420, CENTER - 280, LEGACY_WORLD - CENTER - 420, 560).fill({ color: hex('#7a2f3f'), alpha: 0.85 });
     // 处理池（上方，重度毒水）
-    g.rect(0, 60, DESIGN_WORLD, CENTER - 480).fill({ color: hex('#8a3540'), alpha: 0.9 });
-    g.rect(0, 60, DESIGN_WORLD, CENTER - 480).fill({ color: 0xff2038, alpha: 0.15 });
+    g.rect(0, 60, LEGACY_WORLD, CENTER - 480).fill({ color: hex('#8a3540'), alpha: 0.9 });
+    g.rect(0, 60, LEGACY_WORLD, CENTER - 480).fill({ color: 0xff2038, alpha: 0.15 });
     // 蓄水池（下方）
-    g.rect(0, CENTER + 440, DESIGN_WORLD, DESIGN_WORLD - CENTER - 500).fill({ color: hex('#1f4a5a'), alpha: 0.8 });
+    g.rect(0, CENTER + 440, LEGACY_WORLD, LEGACY_WORLD - CENTER - 500).fill({ color: hex('#1f4a5a'), alpha: 0.8 });
     // 水道边缘警示线
-    g.rect(0, CENTER - 288, DESIGN_WORLD, 8).fill(hex('#2a3a44'));
-    g.rect(0, CENTER + 280, DESIGN_WORLD, 8).fill(hex('#2a3a44'));
+    g.rect(0, CENTER - 288, LEGACY_WORLD, 8).fill(hex('#2a3a44'));
+    g.rect(0, CENTER + 280, LEGACY_WORLD, 8).fill(hex('#2a3a44'));
+    this.drawWaterEdgeDetail(g);
 
     // 铁质管道墙（带缺口，形成环形通路）
     const pipes = [
@@ -676,19 +1089,20 @@ export class GameDirector extends Script<Scene> {
   /** 地图 3：花园「密语花园」 */
   private buildGarden(): void {
     const g = this.bg;
-    g.rect(0, 0, DESIGN_WORLD, DESIGN_WORLD).fill(hex('#2e5a2e'));
+    g.rect(0, 0, LEGACY_WORLD, LEGACY_WORLD).fill(hex('#2e5a2e'));
+    this.drawGroundDetail(g, 3);
     // 草地斑块
     for (let i = 0; i < 90; i++) {
-      const x = (i * 431) % DESIGN_WORLD;
-      const y = (i * 277) % DESIGN_WORLD;
+      const x = (i * 431) % LEGACY_WORLD;
+      const y = (i * 277) % LEGACY_WORLD;
       g.circle(x, y, 60 + (i % 5) * 18).fill({ color: 0x3a6b38, alpha: 0.55 });
     }
     // 外围栅栏：视觉与碰撞边界保持一致，避免玩家贴着看不见的墙移动。
     const fenceRects: { x: number; y: number; w: number; h: number }[] = [
-      { x: 20, y: 20, w: DESIGN_WORLD - 40, h: 18 },
-      { x: 20, y: DESIGN_WORLD - 38, w: DESIGN_WORLD - 40, h: 18 },
-      { x: 20, y: 20, w: 18, h: DESIGN_WORLD - 40 },
-      { x: DESIGN_WORLD - 38, y: 20, w: 18, h: DESIGN_WORLD - 40 },
+      { x: 20, y: 20, w: LEGACY_WORLD - 40, h: 18 },
+      { x: 20, y: LEGACY_WORLD - 38, w: LEGACY_WORLD - 40, h: 18 },
+      { x: 20, y: 20, w: 18, h: LEGACY_WORLD - 40 },
+      { x: LEGACY_WORLD - 38, y: 20, w: 18, h: LEGACY_WORLD - 40 },
     ];
     for (const f of fenceRects) {
       g.roundRect(f.x, f.y, f.w, f.h, 6).fill(hex('#6a5036')).stroke({ color: hex('#3f2e1d'), width: 4 });
@@ -714,6 +1128,7 @@ export class GameDirector extends Script<Scene> {
       g.rect(px - 12, py - 8, 24, 16).fill({ color: 0xffd9d9, alpha: 0.8 });
     }
     g.rect(CENTER - 60, CENTER - 1040, 120, 60).fill(hex('#8a6a42')).stroke({ color: hex('#5a4632'), width: 3 });
+    this.drawPondShoreDetail(g);
 
     // 古树根区（最北）
     g.circle(CENTER, 260, 170).fill(hex('#6a4a2a')).stroke({ color: hex('#3f2a16'), width: 6 });
@@ -855,6 +1270,7 @@ export class GameDirector extends Script<Scene> {
       stars: acct?.stars ?? 0,
       aim: -Math.PI / 2,
       atkTimer: 0,
+      attackAnimTimer: 0,
       invuln: 0,
       node,
       body,
@@ -862,6 +1278,11 @@ export class GameDirector extends Script<Scene> {
       hpBar,
       petals,
     };
+    this.petalRuntime = Array.from({ length: PETAL_SLOTS }, () => ({ x, y, r: 0, active: false }));
+    this.attackHitMobs.clear();
+    this.attackLifeSteal = 0;
+    this.attackHealDone = false;
+    this.attackFxDone = false;
     this.mouseWX = x;
     this.mouseWY = y - 200;
     this.rebuildPlayerVisuals();
@@ -967,13 +1388,13 @@ export class GameDirector extends Script<Scene> {
   }
 
   // ---- 地图机制 ----
-  /** 世界坐标 → 设计坐标（背景与地形数据按 4000 设计、×2 放大） */
+  /** 世界坐标 → 旧地图设计坐标（背景与地形数据按 4000 设计、MAP_WORLD_SCALE 放大） */
   private dx(x: number): number {
-    return x / MAP_SCALE;
+    return x / MAP_WORLD_SCALE;
   }
 
   private dy(y: number): number {
-    return y / MAP_SCALE;
+    return y / MAP_WORLD_SCALE;
   }
 
   /** 下水道干燥平台判定 */
@@ -1037,8 +1458,10 @@ export class GameDirector extends Script<Scene> {
     if (this.mapId !== 3) return false;
     const lx = this.dx(x);
     const ly = this.dy(y);
+    const playerDesignRadius = PLAYER_RADIUS / MAP_WORLD_SCALE;
     return GARDEN_THORNS.some(
-      (t) => lx > t.x - PLAYER_RADIUS && lx < t.x + t.w + PLAYER_RADIUS && ly > t.y - PLAYER_RADIUS && ly < t.y + t.h + PLAYER_RADIUS,
+      (t) => lx > t.x - playerDesignRadius && lx < t.x + t.w + playerDesignRadius
+        && ly > t.y - playerDesignRadius && ly < t.y + t.h + playerDesignRadius,
     );
   }
 
@@ -1120,8 +1543,8 @@ export class GameDirector extends Script<Scene> {
     // 地图氛围粒子（世界坐标）
     if (this.mapId === 2 && Math.random() < delta * 24) {
       const top = Math.random() < 0.5;
-      const x = top ? 400 + Math.random() * (WORLD - 800) : (CENTER + 450) * MAP_SCALE + Math.random() * 2600;
-      const y = top ? 200 + Math.random() * (CENTER - 500) * MAP_SCALE : (CENTER - 1500) * MAP_SCALE + Math.random() * 6000;
+      const x = top ? 400 + Math.random() * (WORLD - 800) : (CENTER + 450) * MAP_WORLD_SCALE + Math.random() * WORLD * 0.28;
+      const y = top ? 200 + Math.random() * (CENTER - 500) * MAP_WORLD_SCALE : (CENTER - 1500) * MAP_WORLD_SCALE + Math.random() * WORLD * 0.52;
       this.spawnParticles(x, y, 1, 0xff3f6f);
     }
     if (this.mapId === 3 && Math.random() < delta * 18) {
@@ -1205,6 +1628,10 @@ export class GameDirector extends Script<Scene> {
     if (f.hp < f.maxHp) f.hp = Math.min(f.maxHp, f.hp + this.playerHealPerSec() * delta);
     if (f.invuln > 0) f.invuln -= delta;
     f.atkTimer -= delta;
+    if (f.attackAnimTimer > 0) {
+      f.attackAnimTimer = Math.max(0, f.attackAnimTimer - delta);
+      if (f.attackAnimTimer === 0) this.attackHitMobs.clear();
+    }
 
     if (this.effectivePosture() === 'attack' && f.atkTimer <= 0) {
       f.atkTimer = ATTACK_INTERVAL;
@@ -1216,19 +1643,52 @@ export class GameDirector extends Script<Scene> {
     f.node.position.set(f.x, f.y);
     f.node.rotation = this.aimAngle;
     const range = this.playerAttackRange();
+    const equipped = this.equippedPetals();
+    const attackProgress = f.attackAnimTimer > 0
+      ? clamp(1 - f.attackAnimTimer / ATTACK_ANIM_TIME, 0, 1)
+      : 0;
+    // 正弦曲线：快速向外冲刺，再在出招结束前回收。
+    const lungeEnvelope = Math.sin(Math.PI * attackProgress);
+    const baseOrbit = PLAYER_RADIUS + 27;
+    const maxLunge = Math.max(PETAL_LUNGE_MIN, range - baseOrbit + 18);
+
     for (let i = 0; i < PETAL_SLOTS; i++) {
       const ang = this.orbit + (i * Math.PI * 2) / PETAL_SLOTS;
       const floatT = this.elapsed * 2.1 + i * 1.37;
       // 稍大的环绕半径 + 上下浮动，让花瓣有独立漂浮感；
       // 旋转方向错开，避免所有花瓣像同一圈贴纸。
-      const r = PLAYER_RADIUS + 27 + Math.sin(floatT) * 4;
+      const baseR = baseOrbit + Math.sin(floatT) * 4;
+      const aimAlign = Math.max(0, Math.cos(ang - f.aim));
+      const lunge = lungeEnvelope * maxLunge * (0.58 + 0.42 * aimAlign);
+      const r = baseR + lunge;
       const px = f.x + Math.cos(ang) * r;
       const py = f.y + Math.sin(ang) * r + Math.sin(floatT * 1.15) * 5;
+      const idleRotation = this.elapsed * (i % 2 === 0 ? 0.55 : -0.48) + i * 0.9;
+      // 冲刺时花瓣尖端朝向外侧；回收后恢复各自的漂浮旋转。
+      const rotation = f.attackAnimTimer > 0 ? ang + Math.PI / 2 : idleRotation;
       f.petals[i].position.set(px, py);
-      f.petals[i].rotation = this.elapsed * (i % 2 === 0 ? 0.55 : -0.48) + i * 0.9;
+      f.petals[i].rotation = rotation;
       const pop = 1 + Math.sin(floatT * 1.4) * 0.055;
       f.petals[i].scale.set(pop);
+
+      const item = equipped[i];
+      const visualS = item ? 16 + tierIndex(item.tier) * 2 : 16;
+      const shape = item ? PETAL_HIT_SHAPES[item.kind] : { offset: 1.05, radius: 1.45 };
+      // drawPetal 的图形原点在花瓣根部；用同一旋转把碰撞圆心移到视觉身体中心，
+      // 并同步轻微呼吸缩放，避免“花瓣尖已碰到但判定在根部”或碰撞明显大于画面。
+      const hitOffset = shape.offset * visualS * pop;
+      const hitX = px + hitOffset * Math.sin(rotation);
+      const hitY = py - hitOffset * Math.cos(rotation);
+      this.petalRuntime[i] = {
+        x: hitX,
+        y: hitY,
+        r: shape.radius * visualS * pop,
+        active: !!item && PETALS[item.kind].category !== 'ranged',
+      };
     }
+
+    // 动画位置和碰撞圆都已在上面同一循环中更新；冲刺过程中接触才结算。
+    if (f.attackAnimTimer > 0) this.resolvePetalHits(equipped);
     // 花朵下方绿血条（florr.io 式，始终水平）
     f.hpBar.clear();
     f.hpBar.position.set(f.x, f.y + PLAYER_RADIUS + 18);
@@ -1238,8 +1698,9 @@ export class GameDirector extends Script<Scene> {
       f.hpBar.rect(-24, -2, 48 * ratio, 4).fill(ratio > 0.4 ? 0x5bd06a : 0xff5b5b);
     }
     const posture = this.effectivePosture();
+    const ringRange = f.attackAnimTimer > 0 ? range + 34 : range;
     f.ring.clear();
-    f.ring.circle(0, 0, range).stroke({
+    f.ring.circle(0, 0, ringRange).stroke({
       color: posture === 'defense' ? 0x3fa8d8 : posture === 'attack' ? 0xffd23f : 0xffffff,
       width: 2,
       alpha: posture === 'normal' ? 0.12 : 0.4,
@@ -1254,42 +1715,80 @@ export class GameDirector extends Script<Scene> {
     }
   }
 
+  /** 出招瞬间只启动冲刺动画并清空本次命中记录；实际伤害在花瓣实时接触时结算。 */
   private doPlayerAttack(): void {
     const f = this.flower!;
-    const dmg = this.totalAttackDamage();
-    const byType = this.damageByType();
-    const damageTypes: DamageType[] = ['physical', 'electric', 'poison'];
-    const range = this.playerAttackRange();
-    const cosA = Math.cos(f.aim);
-    const sinA = Math.sin(f.aim);
+    f.attackAnimTimer = ATTACK_ANIM_TIME;
+    this.attackHitMobs.clear();
+    this.attackHealDone = false;
+    this.attackFxDone = false;
     let lifeSteal = 0;
-    let venomDmg = 0;
     for (const p of this.equippedPetals()) {
       const def = PETALS[p.kind];
       lifeSteal += (def.lifesteal ?? 0) * TIER_META[p.tier].petalMul;
-      if (p.kind === 'venom') venomDmg += (def.damage ?? 6) * TIER_META[p.tier].petalMul;
     }
-    let hit = false;
-    for (const m of this.mobs) {
-      const d = Math.hypot(m.x - f.x, m.y - f.y);
-      if (d > range + m.size * 0.5) continue;
-      const ux = (m.x - f.x) / (d || 1);
-      const uy = (m.y - f.y) / (d || 1);
-      if (ux * cosA + uy * sinA < -0.25) continue;
-      let firstType = true;
-      for (const type of damageTypes) {
-        if (byType[type] <= 0 || m.hp <= 0) continue;
-        this.damageMob(m, byType[type], f.x, f.y, type, firstType);
-        firstType = false;
+    this.attackLifeSteal = lifeSteal;
+  }
+
+  /** 每帧用花瓣当前碰撞圆与怪物碰撞圆做真实重叠判定；每片花瓣对每只怪一次出招只命中一次。 */
+  private resolvePetalHits(equipped: PetalInstance[]): void {
+    const f = this.flower!;
+    const damageMul = 1 + this.talentMul('damage');
+
+    for (let i = 0; i < PETAL_SLOTS; i++) {
+      const p = equipped[i];
+      const runtime = this.petalRuntime[i];
+      if (!p || !runtime?.active) continue;
+      const def = PETALS[p.kind];
+      // 远程花瓣仍由 fireRanged 投射物处理，这里不能再按近战圆碰撞重复结算。
+      if (def.category === 'ranged') continue;
+
+      const tierMul = TIER_META[p.tier].petalMul;
+      const dmg = (def.damage ?? 0) * tierMul * damageMul;
+      if (dmg <= 0) continue;
+
+      for (const m of [...this.mobs]) {
+        if (m.hp <= 0) continue;
+        const mobRadius = m.size * 0.5;
+        const dx = m.x - runtime.x;
+        const dy = m.y - runtime.y;
+        const hitRadius = runtime.r + mobRadius;
+        if (dx * dx + dy * dy > hitRadius * hitRadius) continue;
+
+        let hitSet = this.attackHitMobs.get(m);
+        if (!hitSet) {
+          hitSet = new Set<number>();
+          this.attackHitMobs.set(m, hitSet);
+        }
+        if (hitSet.has(i)) continue;
+        hitSet.add(i);
+
+        this.damageMob(
+          m,
+          dmg,
+          runtime.x,
+          runtime.y,
+          petalDamageType(p.kind),
+          true,
+          def.knockback ?? 30,
+        );
+
+        if (p.kind === 'venom' && m.hp > 0 && !MONSTERS[m.kind].training) {
+          m.poisonT = 2;
+          m.poisonDps = Math.max(1, dmg * 0.12);
+        }
+
+        // 保留旧版“本次出招造成伤害后按总伤害与吸血率结算一次”的数值关系。
+        if (!this.attackHealDone && this.attackLifeSteal > 0) {
+          f.hp = Math.min(f.maxHp, f.hp + this.totalAttackDamage() * this.attackLifeSteal);
+          this.attackHealDone = true;
+        }
+        if (!this.attackFxDone) {
+          this.spawnParticles(runtime.x, runtime.y, 4, 0xfff3c4);
+          this.attackFxDone = true;
+        }
       }
-      if (venomDmg > 0 && m.hp > 0 && !MONSTERS[m.kind].training) {
-        m.poisonT = 2;
-        m.poisonDps = Math.max(1, venomDmg * 0.12);
-      }
-      hit = true;
     }
-    if (hit && lifeSteal > 0) f.hp = Math.min(f.maxHp, f.hp + dmg * lifeSteal);
-    if (hit) this.spawnParticles(f.x + cosA * 60, f.y + sinA * 60, 4, 0xfff3c4);
   }
 
   private fireRanged(delta: number): void {
@@ -1552,6 +2051,7 @@ export class GameDirector extends Script<Scene> {
     fromY: number,
     damageType: DamageType = 'physical',
     applyKnockback = true,
+    knockbackForce = 30,
   ): void {
     const def = MONSTERS[m.kind];
     const mult = damageMultiplier(damageType, m.bodyType);
@@ -1574,8 +2074,8 @@ export class GameDirector extends Script<Scene> {
     m.flash = 0.1;
     if (applyKnockback) {
       const d = Math.hypot(m.x - fromX, m.y - fromY) || 1;
-      const nx = m.x + ((m.x - fromX) / d) * 30;
-      const ny = m.y + ((m.y - fromY) / d) * 30;
+      const nx = m.x + ((m.x - fromX) / d) * knockbackForce;
+      const ny = m.y + ((m.y - fromY) / d) * knockbackForce;
       if (!this.collideCircle(nx, ny, m.size * 0.5)) {
         m.x = nx;
         m.y = ny;
@@ -1985,17 +2485,17 @@ export class GameDirector extends Script<Scene> {
         x = x0 + Math.random() * (x1 - x0);
         y = y0 + Math.random() * (y1 - y0);
       } else if (zone.dir === 'down') {
-        x = (CENTER - 900 + Math.random() * 1800) * MAP_SCALE;
-        y = (CENTER + 300 + Math.random() * 1500) * MAP_SCALE;
+        x = (CENTER - 900 + Math.random() * 1800) * MAP_WORLD_SCALE;
+        y = (CENTER + 300 + Math.random() * 1500) * MAP_WORLD_SCALE;
       } else if (zone.dir === 'up') {
-        x = (CENTER - 900 + Math.random() * 1800) * MAP_SCALE;
-        y = (CENTER - 1500 - Math.random() * 300) * MAP_SCALE;
+        x = (CENTER - 900 + Math.random() * 1800) * MAP_WORLD_SCALE;
+        y = (CENTER - 1500 - Math.random() * 300) * MAP_WORLD_SCALE;
       } else if (zone.dir === 'left') {
-        x = (CENTER - 1500 - Math.random() * 300) * MAP_SCALE;
-        y = (CENTER - 900 + Math.random() * 1800) * MAP_SCALE;
+        x = (CENTER - 1500 - Math.random() * 300) * MAP_WORLD_SCALE;
+        y = (CENTER - 900 + Math.random() * 1800) * MAP_WORLD_SCALE;
       } else {
-        x = (CENTER + 300 + Math.random() * 1500) * MAP_SCALE;
-        y = (CENTER - 900 + Math.random() * 1800) * MAP_SCALE;
+        x = (CENTER + 300 + Math.random() * 1500) * MAP_WORLD_SCALE;
+        y = (CENTER - 900 + Math.random() * 1800) * MAP_WORLD_SCALE;
       }
       if (x < 60 || y < 60 || x > WORLD - 60 || y > WORLD - 60) continue;
       if (Math.hypot(x - f.x, y - f.y) < SPAWN_MARGIN) continue;
@@ -2065,8 +2565,9 @@ export class GameDirector extends Script<Scene> {
         this.toast('⚠ 停电！路灯熄灭，无人机数量增加');
       } else if (r < 0.8) {
         const a = Math.random() * Math.PI * 2;
-        const x = clamp(WORLD_CENTER + Math.cos(a) * 3200, 240, WORLD - 240);
-        const y = clamp(WORLD_CENTER + Math.sin(a) * 3200, 240, WORLD - 240);
+        const airdropRadius = WORLD * 0.42;
+        const x = clamp(WORLD_CENTER + Math.cos(a) * airdropRadius, 240, WORLD - 240);
+        const y = clamp(WORLD_CENTER + Math.sin(a) * airdropRadius, 240, WORLD - 240);
         this.spawnPickup('battery', 'rare', x, y);
         this.spawnPickup('meat', 'rare', x + 40, y);
         this.toast('📦 空投补给已空降在地图边缘');
@@ -2176,18 +2677,14 @@ export class GameDirector extends Script<Scene> {
     }
     // 下水道毒水区
     if (this.mapId === 2) {
-      m.rect(ox + (CENTER + 420) * MAP_SCALE * scale, oy, (WORLD - (CENTER + 420) * MAP_SCALE) * scale, s).fill({ color: 0xff3040, alpha: 0.28 });
-      m.rect(ox, oy, s, (CENTER - 420) * MAP_SCALE * scale).fill({ color: 0xff3040, alpha: 0.38 });
+      m.rect(ox + (CENTER + 420) * MAP_WORLD_SCALE * scale, oy, (WORLD - (CENTER + 420) * MAP_WORLD_SCALE) * scale, s).fill({ color: 0xff3040, alpha: 0.28 });
+      m.rect(ox, oy, s, (CENTER - 420) * MAP_WORLD_SCALE * scale).fill({ color: 0xff3040, alpha: 0.38 });
     }
     m.circle(ox + this.safeX * scale, oy + this.safeY * scale, 4).fill(0x3fa8d8);
     for (const p of this.portals()) {
       m.circle(ox + p.x * scale, oy + p.y * scale, 4).fill(p.color);
     }
-    let count = 0;
-    for (const mob of this.mobs) {
-      if (count++ > 40) break;
-      m.circle(ox + mob.x * scale, oy + mob.y * scale, 2).fill(0xff5b5b);
-    }
+    // 按需求不在小地图上显示怪物红点，只保留玩家、安全区和传送门等导航标记。
     const f = this.flower!;
     m.circle(ox + f.x * scale, oy + f.y * scale, 5).fill(0xffffff).stroke({ color: 0x7fd6ff, width: 2 });
   }

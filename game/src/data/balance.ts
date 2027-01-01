@@ -60,15 +60,16 @@ export interface PetalDef {
   category: PetalCategory;
   desc: string;
   color: string;
+  // common 基础值；高等级按 petalMul 放大
   damage?: number;
   healPerSec?: number;
-  moveBonus?: number;
-  visionBonus?: number;
+  moveBonus?: number; // 0.02 = +2%
+  visionBonus?: number; // 0.12
   armorBonus?: number;
-  knockback?: number;
-  lifesteal?: number;
-  rangePx?: number;
-  cooldown?: number;
+  knockback?: number; // px
+  lifesteal?: number; // 0.1 = 10%
+  rangePx?: number; // ranged 射程
+  cooldown?: number; // ranged 冷却秒
   damageType?: DamageType;
   tags?: string[];
 }
@@ -101,8 +102,11 @@ export const PETALS: Record<PetalKind, PetalDef> = {
 export type MonsterKind =
   | 'rat' | 'dog' | 'cat' | 'roach' | 'drone' | 'watertruck' | 'toycar'
   | 'antnest' | 'ant' | 'patrol'
+  // 下水道「奔流管网」
   | 'sewerrat' | 'toxisnail' | 'leech' | 'crab' | 'frog' | 'turtle' | 'jelly'
+  // 花园「密语花园」
   | 'aphid' | 'spider' | 'ladybug' | 'bee' | 'wasp' | 'worm' | 'mantis' | 'hive'
+  // 训练场专用靶子，不进入普通刷怪池
   | 'trainingdummy';
 
 export type MonsterBehavior = 'melee' | 'ranged' | 'charger' | 'nest' | 'summoner';
@@ -119,7 +123,7 @@ export interface MonsterDef {
   baseDamage: number;
   baseXp: number;
   speed: number;
-  size: number;
+  size: number; // 相对主角 120px 的显示高度倍率
   color: string;
   behavior: MonsterBehavior;
   drops: MonsterDrop[];
@@ -128,7 +132,7 @@ export interface MonsterDef {
   projectileSpeed?: number;
   chargeSpeed?: number;
   chargeCooldown?: number;
-  summonKind?: MonsterKind;
+  summonKind?: MonsterKind; // summoner 召唤的怪物种类，默认 drone
   bodyType?: BodyType;
   tags?: string[];
   training?: boolean;
@@ -145,6 +149,7 @@ export const MONSTERS: Record<MonsterKind, MonsterDef> = {
   antnest: { id: 'antnest', name: '蚂蚁洞', baseHp: 120, baseDamage: 0, baseXp: 30, speed: 0, size: 1.0, color: '#a5723f', behavior: 'nest', attackRange: 0, drops: [{ petal: 'mandible', chance: 0.25 }, { petal: 'meat', chance: 0.1 }] },
   ant: { id: 'ant', name: '蚂蚁', baseHp: 10, baseDamage: 3, baseXp: 2, speed: 110, size: 0.2, color: '#2f2018', behavior: 'melee', attackRange: 18, attackCooldown: 0.5, drops: [{ petal: 'mandible', chance: 0.05 }, { petal: 'meat', chance: 0.05 }] },
   patrol: { id: 'patrol', name: '巡逻无人机', baseHp: 220, baseDamage: 14, baseXp: 60, speed: 100, size: 1.17, color: '#e0a02f', behavior: 'summoner', attackRange: 360, attackCooldown: 2.6, projectileSpeed: 380, drops: [{ petal: 'battery', chance: 0.15 }, { petal: 'rotor', chance: 0.1 }, { petal: 'shock', chance: 0.05 }] },
+  // ---- 下水道「奔流管网」 ----
   sewerrat: { id: 'sewerrat', name: '下水道老鼠', baseHp: 20, baseDamage: 5, baseXp: 6, speed: 150, size: 0.32, color: '#6a7a68', behavior: 'melee', attackRange: 30, attackCooldown: 0.6, drops: [{ petal: 'venom', chance: 0.12 }, { petal: 'tooth', chance: 0.15 }, { petal: 'meat', chance: 0.1 }] },
   toxisnail: { id: 'toxisnail', name: '毒蜗牛', baseHp: 40, baseDamage: 6, baseXp: 9, speed: 60, size: 0.4, color: '#7fc97f', behavior: 'melee', attackRange: 26, attackCooldown: 0.9, drops: [{ petal: 'venom', chance: 0.2 }, { petal: 'shell', chance: 0.1 }, { petal: 'leaf', chance: 0.08 }] },
   leech: { id: 'leech', name: '水蛭', baseHp: 30, baseDamage: 7, baseXp: 10, speed: 140, size: 0.3, color: '#8a3f4a', behavior: 'charger', attackRange: 34, attackCooldown: 1.6, chargeSpeed: 460, drops: [{ petal: 'venom', chance: 0.15 }, { petal: 'meat', chance: 0.12 }, { petal: 'dew', chance: 0.08 }] },
@@ -152,6 +157,7 @@ export const MONSTERS: Record<MonsterKind, MonsterDef> = {
   frog: { id: 'frog', name: '绿青蛙', baseHp: 55, baseDamage: 12, baseXp: 14, speed: 120, size: 0.45, color: '#6fbf5a', behavior: 'charger', attackRange: 40, attackCooldown: 1.8, chargeSpeed: 500, drops: [{ petal: 'venom', chance: 0.15 }, { petal: 'algae', chance: 0.12 }, { petal: 'meat', chance: 0.1 }] },
   turtle: { id: 'turtle', name: '铁壳鳄龟', baseHp: 240, baseDamage: 14, baseXp: 30, speed: 70, size: 0.8, color: '#5a7a4a', behavior: 'melee', attackRange: 40, attackCooldown: 1.2, drops: [{ petal: 'shell', chance: 0.2 }, { petal: 'algae', chance: 0.15 }, { petal: 'dew', chance: 0.1 }] },
   jelly: { id: 'jelly', name: '漂流水母', baseHp: 45, baseDamage: 9, baseXp: 15, speed: 100, size: 0.5, color: '#c98fd8', behavior: 'ranged', attackRange: 280, attackCooldown: 1.7, projectileSpeed: 320, drops: [{ petal: 'coil', chance: 0.15 }, { petal: 'battery', chance: 0.1 }, { petal: 'algae', chance: 0.12 }] },
+  // ---- 花园「密语花园」 ----
   aphid: { id: 'aphid', name: '蚜虫', baseHp: 12, baseDamage: 2, baseXp: 3, speed: 130, size: 0.2, color: '#a8d84a', behavior: 'melee', attackRange: 16, attackCooldown: 0.4, drops: [{ petal: 'leaf', chance: 0.15 }, { petal: 'meat', chance: 0.08 }, { petal: 'iris', chance: 0.04 }] },
   spider: { id: 'spider', name: '蜘蛛', baseHp: 35, baseDamage: 8, baseXp: 11, speed: 110, size: 0.35, color: '#2f2a33', behavior: 'melee', attackRange: 24, attackCooldown: 0.8, drops: [{ petal: 'iris', chance: 0.12 }, { petal: 'leaf', chance: 0.1 }, { petal: 'leg', chance: 0.08 }] },
   ladybug: { id: 'ladybug', name: '瓢虫', baseHp: 80, baseDamage: 12, baseXp: 18, speed: 130, size: 0.45, color: '#e0503f', behavior: 'charger', attackRange: 36, attackCooldown: 1.5, chargeSpeed: 480, drops: [{ petal: 'shell', chance: 0.15 }, { petal: 'iris', chance: 0.1 }, { petal: 'leaf', chance: 0.08 }] },
@@ -178,6 +184,7 @@ export const MONSTERS: Record<MonsterKind, MonsterDef> = {
   },
 };
 
+// 花瓣伤害标签：治疗/辅助不参与伤害克制。
 export const PETAL_DAMAGE_TYPES: Partial<Record<PetalKind, DamageType>> = {
   tooth: 'physical',
   fang: 'physical',
@@ -207,6 +214,7 @@ export const BODY_TYPE_LABELS: Record<BodyType, string> = {
   aquatic: '水生身体',
 };
 
+// 标签基础平衡：克制倍率只做温和修正，避免新手期战斗节奏大幅漂移。
 export const DAMAGE_TYPE_MATRIX: Record<DamageType, Record<BodyType, number>> = {
   physical: { organic: 1.0, mechanical: 0.9, armored: 0.72, aquatic: 1.0 },
   electric: { organic: 0.95, mechanical: 1.32, armored: 1.0, aquatic: 1.18 },
@@ -274,6 +282,7 @@ export interface PetalSource {
   bodyType: BodyType;
 }
 
+/** 从当前怪物掉落表反查来源；这是游戏内基础掉落率，不是官方公布概率。 */
 export function petalSources(kind: PetalKind): PetalSource[] {
   return Object.values(MONSTERS)
     .filter((m) => !m.training)
@@ -302,10 +311,13 @@ export interface ZoneDef {
   name: string;
   dir: 'up' | 'down' | 'left' | 'right';
   tierWeights: Partial<Record<Tier, number>>;
+  /** 刷怪矩形 [x0, y0, x1, y1]（设计坐标 4000×4000）；有值优先于 dir 使用 */
   rect?: [number, number, number, number];
+  /** 本区域的怪物池；缺省走通用池 */
   monsters?: MonsterKind[];
 }
 
+/** 区域难度色：绿=安全起步，黄=中等，橙=困难，红=高危 */
 export type ZoneDifficulty = 'easy' | 'medium' | 'hard' | 'extreme';
 export const ZONE_DIFF_COLOR: Record<ZoneDifficulty, string> = {
   easy: '#7ed957',
@@ -324,7 +336,7 @@ export function zoneDifficulty(zone: ZoneDef): ZoneDifficulty {
   return 'extreme';
 }
 
-// 地图 1：城市十字路口（出生点在中部「商业街」，周围一圈全是绿/黄难度区，
+// 地图 1：城市十字路口（出生点在中部「商业街」——周围一圈全是绿/黄难度区，
 // 高难度区域全部推到城市四角，离出生点足够远）
 export const ZONES: ZoneDef[] = [
   { id: 'c-start', name: '商业街', dir: 'down', tierWeights: { common: 0.55, unusual: 0.45 }, rect: [1300, 1400, 2700, 2700], monsters: ['rat', 'roach', 'cat'] },
@@ -366,8 +378,10 @@ export const MAP_ZONES: Record<number, ZoneDef[]> = {
 
 export function rollTier(zone: ZoneDef, rnd: () => number = Math.random): Tier {
   const r = rnd();
+  let acc = 0;
   for (const t of TIERS) {
     const w = zone.tierWeights[t] ?? 0;
+    acc += w;
     if (r <= acc) return t;
   }
   return 'common';
@@ -417,6 +431,7 @@ export const TALENTS: TalentDef[] = [
 
 // ---- 合成 ----
 export function craftSuccessRate(fromTier: Tier): number {
+  // common->unusual 0.64，此后逐级 ÷2
   let rate = 0.64;
   const idx = tierIndex(fromTier);
   for (let i = 0; i < idx; i++) rate /= 2;
@@ -430,7 +445,7 @@ export interface RedeemCodeDef {
   desc: string;
   tiers: Tier[];
   count: number;
-  randomTierRange?: [Tier, Tier];
+  randomTierRange?: [Tier, Tier]; // 含两端，各等级等概率
 }
 export const REDEEM_CODES: RedeemCodeDef[] = [
   { code: '63tb', desc: '随机 ultra 5 个', tiers: ['ultra'], count: 5 },
@@ -447,7 +462,7 @@ export const ADMIN_GUILD = 'admin';
 export interface MapInfo {
   id: number;
   name: string;
-  desc: [string, string, string];
+  desc: [string, string, string]; // 地图特点 / 推荐花瓣 / 主要掉落
   locked: boolean;
 }
 export const MAPS: MapInfo[] = [
