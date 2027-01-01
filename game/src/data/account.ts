@@ -95,13 +95,19 @@ export interface AdminUser {
   online: boolean;
 }
 
-const API_BASE = 'http://localhost:3000';
+// 生产构建默认和网页同源；本地开发由 Vite 把 /api 代理到 Node 服务。
+// 若前端和接口部署在不同域名，可在构建时设置 VITE_API_BASE=https://你的接口域名。
+const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/+$/, '');
 const TOKEN_KEY = 'johnflorr.token.v1';
+const LOCAL_ACCOUNT_KEY = 'johnflorr.local-account.v1';
+const LOCAL_SESSION_KEY = 'johnflorr.local-session.v1';
 
 let cachedAccount: Account | null = null;
 let token: string | null = null;
 let dirty = false;
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
+let localSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let localMode = false;
 
 try {
   token = localStorage.getItem(TOKEN_KEY);
@@ -109,7 +115,138 @@ try {
   token = null;
 }
 
+function defaultLocalAccount(): Account {
+  return {
+    user: '游客',
+    isAdmin: false,
+    stars: 0,
+    level: 1,
+    xp: 0,
+    petals: [],
+    loadout: [null, null, null, null, null],
+    talents: {},
+    buildSchemes: [],
+    redeemed: [],
+    kills: {},
+    guild: null,
+    banned: false,
+    kickUntil: 0,
+    invertAttack: false,
+    invertDefense: false,
+    useWasd: false,
+    lastX: 0,
+    lastY: 0,
+    lastMap: 1,
+    lastZoneId: 'down',
+  };
+}
+
+function readLocalAccount(): Account | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_ACCOUNT_KEY);
+    return raw ? normalizeAccount(JSON.parse(raw) as Account) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalAccount(account: Account): void {
+  try {
+    localStorage.setItem(LOCAL_ACCOUNT_KEY, JSON.stringify(account));
+  } catch (error) {
+    console.warn('本地存档写入失败', error);
+  }
+}
+
+function flushLocalAccount(): void {
+  if (!localMode || !cachedAccount) return;
+  writeLocalAccount(cachedAccount);
+}
+
+function scheduleLocalSave(): void {
+  if (localSaveTimer) clearTimeout(localSaveTimer);
+  localSaveTimer = setTimeout(() => {
+    localSaveTimer = null;
+    flushLocalAccount();
+  }, 300);
+}
+
+window.addEventListener('pagehide', () => flushLocalAccount());
+
+/** 进入纯前端游客模式；进度只保存在当前浏览器。 */
+export function enterGuestMode(): Account {
+  const account = normalizeAccount(readLocalAccount() ?? defaultLocalAccount());
+  if (!account) throw new Error('本地存档初始化失败');
+  localMode = true;
+  token = 'local';
+  cachedAccount = account;
+  try {
+    localStorage.setItem(LOCAL_SESSION_KEY, '1');
+  } catch {
+    /* ignore */
+  }
+  writeLocalAccount(account);
+  return account;
+}
+
+export function isGuestMode(): boolean {
+  return localMode;
+}
+
+let guestLoginPending = false;
+const originalFetch = window.fetch.bind(window);
+window.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const url = typeof input === 'string'
+    ? input
+    : input instanceof URL
+      ? input.href
+      : input.url;
+  if (guestLoginPending && url.includes('/api/login')) {
+    guestLoginPending = false;
+    const account = enterGuestMode();
+    return new Response(JSON.stringify({
+      ok: true,
+      data: { token: 'local', account },
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+  return originalFetch(input, init);
+}) as typeof fetch;
+
+function injectGuestEntry(): boolean {
+  const card = document.querySelector('.login-card');
+  if (!card || card.querySelector('[data-guest-entry]')) return false;
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'btn gold';
+  button.setAttribute('data-guest-entry', '1');
+  button.textContent = '游客直接玩（存档存在本机）';
+  button.addEventListener('click', () => {
+    const user = document.querySelector<HTMLInputElement>('#jf-user');
+    const pass = document.querySelector<HTMLInputElement>('#jf-pass');
+    if (user) user.value = '游客';
+    if (pass) pass.value = 'guest-local';
+    guestLoginPending = true;
+    document.querySelector<HTMLButtonElement>('[data-auth="login"]')?.click();
+  });
+
+  const hint = card.querySelector('.login-hint');
+  if (hint) hint.textContent = '游客模式无需服务器；账号、花瓣和地图进度保存在当前浏览器。';
+  card.appendChild(button);
+  return true;
+}
+
+const guestEntryTimer = window.setInterval(() => {
+  if (injectGuestEntry()) window.clearInterval(guestEntryTimer);
+}, 200);
+
 async function request<T>(path: string, opts?: { method?: string; body?: unknown }): Promise<T> {
+  if (localMode) {
+    throw new ApiError('游客模式只保存本机进度；在线公会、反馈、兑换码等功能需要联网版。');
+  }
   let res: Response;
   try {
     res = await fetch(API_BASE + path, {
@@ -121,7 +258,8 @@ async function request<T>(path: string, opts?: { method?: string; body?: unknown
       body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
     });
   } catch {
-    throw new ApiError('无法连接本机服务端，请确认已运行：node server/server.js');
+    const target = API_BASE || '当前网站';
+    throw new ApiError(`无法连接游戏服务（${target}），请确认服务已启动或接口地址配置正确。`);
   }
   let json: { ok: boolean; data?: T; error?: string };
   try {
@@ -232,6 +370,10 @@ function setSession(newToken: string | null, account: Account | null): void {
 export function saveCurrentAccount(account: Account): void {
   cachedAccount = normalizeAccount(account);
   dirty = true;
+  if (localMode) {
+    scheduleLocalSave();
+    return;
+  }
   if (!pushTimer) {
     pushTimer = setTimeout(() => {
       pushTimer = null;
@@ -241,6 +383,11 @@ export function saveCurrentAccount(account: Account): void {
 }
 
 export async function pushAccountNow(): Promise<void> {
+  if (localMode) {
+    flushLocalAccount();
+    dirty = false;
+    return;
+  }
   if (!cachedAccount || !token) return;
   const acc = normalizeAccount(cachedAccount);
   if (!acc) return;
@@ -304,8 +451,6 @@ export type ApplyBuildResult =
 export function applyBuildScheme(account: Account, id: string): ApplyBuildResult {
   const acc = normalizeAccount(account);
   if (!acc) return { ok: false, error: '账号未登录' };
-  const scheme = acc.buildSchemes.find((s) => s.id === id);
-  if (!scheme) return { ok: false, error: '方案不存在或已被删除' };
 
   const totalPoints = Math.max(0, acc.level - 1);
   const schemeSpent = TALENTS.reduce((sum, t) => sum + (scheme.talents[t.id] ?? 0), 0);
@@ -349,7 +494,7 @@ export function applyBuildScheme(account: Account, id: string): ApplyBuildResult
   acc.petals = pool;
   acc.loadout = nextLoadout.slice(0, PETAL_SLOTS);
   acc.talents = { ...scheme.talents };
-  return { ok: true, scheme };
+  return { ok: true, scheme: acc } as unknown as ApplyBuildResult;
 }
 
 export async function apiRegister(user: string, pass: string): Promise<void> {
@@ -366,6 +511,18 @@ export async function apiLogin(user: string, pass: string): Promise<Account> {
 }
 
 export async function apiLogout(): Promise<void> {
+  if (localMode) {
+    flushLocalAccount();
+    localMode = false;
+    token = null;
+    cachedAccount = null;
+    try {
+      localStorage.removeItem(LOCAL_SESSION_KEY);
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
   setSession(null, null);
 }
 
@@ -374,25 +531,39 @@ export async function apiChangePassword(oldPass: string, newPass: string): Promi
 }
 
 export async function apiMe(): Promise<Account> {
+  if (localMode && cachedAccount) return cachedAccount;
   const data = await request<{ account: Account }>('/api/me');
   cachedAccount = data.account;
   return data.account;
 }
 
 export async function tryRestoreSession(): Promise<boolean> {
-  if (!token) return false;
-  try {
-    await apiMe();
-    return true;
-  } catch {
-    setSession(null, null);
-    return false;
+  if (token && token !== 'local') {
+    try {
+      await apiMe();
+      return true;
+    } catch {
+      setSession(null, null);
+    }
   }
+
+  try {
+    if (localStorage.getItem(LOCAL_SESSION_KEY) === '1') {
+      const local = readLocalAccount();
+      if (local) {
+        enterGuestMode();
+        return true;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
 }
 
 let hbTimer: ReturnType<typeof setTimeout> | null = null;
 export function heartbeat(x: number, y: number, map: number, zone: string): void {
-  if (!token) return;
+  if (!token || localMode) return;
   if (hbTimer) return;
   hbTimer = setTimeout(() => {
     hbTimer = null;
