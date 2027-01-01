@@ -31,6 +31,34 @@ jobs:
       - name: Install game dependencies
         run: npm ci --prefix game
 
+      - name: Temporary source compatibility patch
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('game/src/data/account.ts')
+          s = p.read_text(encoding='utf-8')
+          marker = "const scheme = acc.buildSchemes.find((s) => s.id === id);"
+          if marker in s:
+              print('applyBuildScheme lookup already present')
+          else:
+              old = """export function applyBuildScheme(account: Account, id: string): ApplyBuildResult {
+            const acc = normalizeAccount(account);
+            if (!acc) return { ok: false, error: '账号未登录' };
+
+            const totalPoints"""
+              new = """export function applyBuildScheme(account: Account, id: string): ApplyBuildResult {
+            const acc = normalizeAccount(account);
+            if (!acc) return { ok: false, error: '账号未登录' };
+            const scheme = acc.buildSchemes.find((s) => s.id === id);
+            if (!scheme) return { ok: false, error: '方案不存在或已被删除' };
+
+            const totalPoints"""
+              if old not in s:
+                  raise SystemExit('applyBuildScheme patch pattern not found')
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+              print('patched applyBuildScheme lookup')
+          PY
+
       - name: Build static game
         run: npm run build --prefix game
 
