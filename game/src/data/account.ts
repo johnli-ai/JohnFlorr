@@ -494,7 +494,7 @@ export function applyBuildScheme(account: Account, id: string): ApplyBuildResult
   acc.petals = pool;
   acc.loadout = nextLoadout.slice(0, PETAL_SLOTS);
   acc.talents = { ...scheme.talents };
-  return { ok: true, scheme: acc } as unknown as ApplyBuildResult;
+  return { ok: true, scheme };
 }
 
 export async function apiRegister(user: string, pass: string): Promise<void> {
