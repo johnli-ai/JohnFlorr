@@ -1,0 +1,9 @@
+{
+  "id": "game-scene",
+  "type": "Scene",
+  "desc": "JohnFlorr 城市十字路口主场景（世界与实体全部由 GameDirector 程序化构建）",
+  "props": { "label": "game", "width": 1920, "height": 1088 },
+  "scripts": [{ "id": "game-director", "script": "scripts/GameDirector.ts" }],
+  "templates": [],
+  "children": []
+}

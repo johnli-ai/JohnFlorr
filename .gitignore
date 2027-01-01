@@ -1,0 +1,26 @@
+# Dependencies and build output
+node_modules/
+dist/
+dist-single/
+game/dist/
+game/dist-single/
+
+# Local runtime data and secrets
+server/data/accounts.json
+server/data/guilds.json
+server/data/feedback.json
+server/data/redeem.json
+server/data/*.json
+!server/data/.gitkeep
+.env
+.env.*
+*.local
+
+# QA, caches, and local tooling
+.reports/
+.seastar-hub/
+.seastar-hub-profile.json
+game/.agents/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,34 @@
+/* 纯机制基础样式：仅保留盒模型重置、指针穿透隔离与弹窗层级兜底，不预置色板、字号、控件外观或入场动效。
+ * 各作品按题材自由定义 :root 变量、界面外观与 .ui-enter/.ui-leave 动效。 */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.ui-root {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ui-interactive {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.ui-hidden {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+/* 弹窗面板须置于 .ui-mask 之上，防止遮罩拦截点击 */
+.ui-modal-surface {
+  position: relative;
+  z-index: 1;
+  pointer-events: auto;
+}
