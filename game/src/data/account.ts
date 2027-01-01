@@ -451,6 +451,8 @@ export type ApplyBuildResult =
 export function applyBuildScheme(account: Account, id: string): ApplyBuildResult {
   const acc = normalizeAccount(account);
   if (!acc) return { ok: false, error: '账号未登录' };
+  const scheme = acc.buildSchemes.find((s) => s.id === id);
+  if (!scheme) return { ok: false, error: '方案不存在或已被删除' };
 
   const totalPoints = Math.max(0, acc.level - 1);
   const schemeSpent = TALENTS.reduce((sum, t) => sum + (scheme.talents[t.id] ?? 0), 0);
