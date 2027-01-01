@@ -4,11 +4,10 @@ import { GameDirector } from './scripts/GameDirector';
 import appHtml from './ui/app.html?raw';
 import { AppUi } from './ui/AppUi';
 
-/** 首屏加载界面背景（天蓝深色，与登录页衔接） */
 export const loadingBackground = 'radial-gradient(circle at 50% 40%, #124a63 0%, #0b2433 70%)';
 
 export type GameData = {
-  phase: string; // login | mapselect | playing
+  phase: string;
   username: string;
   isAdmin: boolean;
   hp: number;
@@ -17,8 +16,8 @@ export type GameData = {
   xp: number;
   xpNext: number;
   stars: number;
-  mapId: number; // 当前地图 1/2/3
-  panel: string; // '' | backpack | craft | talents | builds | training | shop | codex | feedback | redeem | players | guild | admin | settings
+  mapId: number;
+  panel: string;
   toast: string;
   toastSeq: number;
 };
@@ -27,8 +26,8 @@ const initialData: GameData = {
   phase: 'login',
   username: '',
   isAdmin: false,
-  hp: 100,
-  maxHp: 100,
+  hp: 140,
+  maxHp: 140,
   level: 1,
   xp: 0,
   xpNext: 50,
